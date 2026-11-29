@@ -14,6 +14,9 @@ int main() {
     quarantine.add(invalid);
 
     assert(quarantine.contains(invalid));
+    assert(quarantine.contains(
+        L"Z:/Users/test/RE9/natives/stm/leveldesign/item/userdata/itemcataloguserdata.user"
+    ));
     assert(!quarantine.contains(other));
 
     return 0;

@@ -10,6 +10,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -31,6 +32,7 @@ enum class SourceKind {
 struct Source {
     SourceKind kind{SourceKind::Unsupported};
     fs::path path{};
+    std::string zip_prefix{};
 };
 
 struct State {
@@ -206,12 +208,15 @@ static bool read_zip_entry_name(mz_zip_archive* zip, mz_uint index, std::string&
     return true;
 }
 
-static bool read_modinfo_name_from_zip(const fs::path& zip_path, std::string& name_out) {
+static std::vector<std::pair<std::string, std::string>> read_modinfo_names_from_zip(
+    const fs::path& zip_path
+) {
+    std::vector<std::pair<std::string, std::string>> result;
     mz_zip_archive zip{};
     const auto zip_filename = zip_path.string();
 
     if (!mz_zip_reader_init_file(&zip, zip_filename.c_str(), 0)) {
-        return false;
+        return result;
     }
 
     const auto file_count = mz_zip_reader_get_num_files(&zip);
@@ -251,14 +256,19 @@ static bool read_modinfo_name_from_zip(const fs::path& zip_path, std::string& na
         );
         mz_free(data);
 
-        if (parse_modinfo_name_text(text, name_out)) {
-            mz_zip_reader_end(&zip);
-            return true;
+        std::string name;
+        if (parse_modinfo_name_text(text, name)) {
+            const auto entry_slash = entry_name.find_last_of("/\\");
+            auto prefix = entry_slash == std::string::npos
+                ? std::string{}
+                : entry_name.substr(0, entry_slash + 1);
+            std::replace(prefix.begin(), prefix.end(), '\\', '/');
+            result.emplace_back(std::move(name), std::move(prefix));
         }
     }
 
     mz_zip_reader_end(&zip);
-    return false;
+    return result;
 }
 
 static std::optional<fs::path> get_game_root() {
@@ -446,6 +456,18 @@ static std::string source_key(const std::string& value) {
     return lowercase_ascii(trim(value));
 }
 
+static bool zip_entry_matches_prefix(const std::string& entry, const std::string& prefix) {
+    if (prefix.empty()) {
+        return true;
+    }
+
+    auto normalized_entry = entry;
+    auto normalized_prefix = prefix;
+    std::replace(normalized_entry.begin(), normalized_entry.end(), '\\', '/');
+    std::replace(normalized_prefix.begin(), normalized_prefix.end(), '\\', '/');
+    return lowercase_ascii(normalized_entry).rfind(lowercase_ascii(normalized_prefix), 0) == 0;
+}
+
 static void add_source_file(
     const std::string& relative,
     const Source& source
@@ -460,7 +482,9 @@ static void add_source_file(
         candidates.begin(),
         candidates.end(),
         [&](const Source& existing) {
-            return existing.kind == source.kind && existing.path == source.path;
+            return existing.kind == source.kind &&
+                   existing.path == source.path &&
+                   existing.zip_prefix == source.zip_prefix;
         }
     );
 
@@ -520,6 +544,10 @@ static void index_zip_source(const Source& source) {
         std::string entry_name;
 
         if (!read_zip_entry_name(&zip, i, entry_name)) {
+            continue;
+        }
+
+        if (!zip_entry_matches_prefix(entry_name, source.zip_prefix)) {
             continue;
         }
 
@@ -597,7 +625,7 @@ static void build_mod_source_index() {
 
             add_source_alias(
                 name,
-                Source{SourceKind::Directory, path}
+                Source{SourceKind::Directory, path, {}}
             );
 
             continue;
@@ -613,20 +641,18 @@ static void build_mod_source_index() {
         auto extension = lowercase_ascii(path.extension().string());
 
         if (extension == ".zip") {
-            std::string name;
-
-            if (!read_modinfo_name_from_zip(path, name)) {
-                name = path.stem().string();
+            auto variants = read_modinfo_names_from_zip(path);
+            if (variants.empty()) {
+                variants.emplace_back(path.stem().string(), std::string{});
             }
 
-            add_source_alias(
-                name,
-                Source{SourceKind::Zip, path}
-            );
+            for (auto& [name, prefix] : variants) {
+                add_source_alias(name, Source{SourceKind::Zip, path, std::move(prefix)});
+            }
         } else if (extension == ".7z" || extension == ".rar") {
             add_source_alias(
                 path.stem().string(),
-                Source{SourceKind::Unsupported, path}
+                Source{SourceKind::Unsupported, path, {}}
             );
         }
 
@@ -675,7 +701,8 @@ static std::optional<Source> find_source_for_file(
             it->second.end(),
             [&](const Source& candidate) {
                 return candidate.kind == owner_source->kind &&
-                       candidate.path == owner_source->path;
+                       candidate.path == owner_source->path &&
+                       candidate.zip_prefix == owner_source->zip_prefix;
             }
         );
 
@@ -694,7 +721,11 @@ static std::optional<Source> find_source_for_file(
     return it->second.front();
 }
 
-static int find_zip_member(mz_zip_archive* zip, const std::string& requested_relative) {
+static int find_zip_member(
+    mz_zip_archive* zip,
+    const std::string& requested_relative,
+    const std::string& prefix
+) {
     const auto file_count = mz_zip_reader_get_num_files(zip);
 
     for (mz_uint i = 0; i < file_count; ++i) {
@@ -705,6 +736,10 @@ static int find_zip_member(mz_zip_archive* zip, const std::string& requested_rel
         std::string entry_name;
 
         if (!read_zip_entry_name(zip, i, entry_name)) {
+            continue;
+        }
+
+        if (!zip_entry_matches_prefix(entry_name, prefix)) {
             continue;
         }
 
@@ -732,7 +767,7 @@ static bool extract_from_zip(
         return false;
     }
 
-    const auto member = find_zip_member(&zip, requested_relative);
+    const auto member = find_zip_member(&zip, requested_relative, source.zip_prefix);
 
     if (member < 0) {
         mz_zip_reader_end(&zip);
